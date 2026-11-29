@@ -1,0 +1,36 @@
+# --- never commit game or console data ---------------------------------
+# Figure dumps are your personal saves and Activision data; IOS WADs are
+# Nintendo's software. Keep them out of the repository.
+/figures/
+*.sky
+*.dmp
+*.dump
+*.wad
+**/figures/
+sd_backup/
+
+# --- downloaded toolchains (see build instructions) ---------------------
+/tools/
+
+# --- build outputs (publish binaries as GitHub Release assets instead) --
+/release/
+firmware/build*/
+firmware/host/*.dll
+firmware/host/*.pdb
+wifi_portal/ios_module/build/
+wifi_portal/tests/build/
+build/
+dist/
+*.spec
+
+# --- Python / editors ---------------------------------------------------
+__pycache__/
+*.pyc
+.venv/
+venv/
+.vscode/
+.idea/
+*.log
+desktop.ini
+Thumbs.db
+firmware/host/*.lib
