@@ -49,6 +49,24 @@ static u32 s_queue_storage[8] ALIGNED(32);
 static u32 s_ip;
 static bool s_full_restart;       // next round: close /dev/net/ip/top and bring Wi-Fi up again
 static volatile u32 s_net_gen;     // bumped on every full restart (send thread reopens its handle)
+// The game is exiting: the Wii's shutdown asks the network service (KD) to stop, and that waits
+// for every socket user to clean up; one that never does leaves the Wii on a black screen. So
+// when the game lets go of the portal (Shutdown, or its last handle closed), everything network-
+// related is released. Not at once: games also close and re-attach the portal while playing (when
+// a figure arrives, for instance), so the release waits LEAVE_GRACE_MS and is called off if the
+// game comes back in the meantime. A real exit just waits that much longer.
+#define LEAVE_GRACE_MS 1500
+static volatile bool s_leave_pending;
+static volatile u32 s_leave_at;
+static volatile bool s_released;  // the network is handed back (the send thread drops its handle)
+void net_release(void) {
+  if (!s_leave_pending) {
+    s_leave_at = g_now_ms;
+    s_leave_pending = true;
+  }
+}
+void net_resume(void) { s_leave_pending = false; }
+static bool leaving(void) { return s_leave_pending && (u32)(g_now_ms - s_leave_at) >= LEAVE_GRACE_MS; }
 
 // IPC buffers (32-byte aligned, flushed/invalidated around every call)
 static u32 s_params[16] ALIGNED(32);
@@ -64,12 +82,20 @@ static void sleep_ms(u32 ms) {
   for (u32 t = 0; t < ms; t += 10) os_message_queue_receive(s_queue, &msg, 0);
 }
 
+// Cache handling for buffers the network software fills. It copies into them with this same ARM
+// CPU, so the new bytes can still be in the data cache when the call returns: discarding the
+// cache *afterwards* (as for memory the PowerPC writes) throws them away, and we would read the
+// previous message instead (what made requests get the answer to the one before). So: write back
+// and discard *before* the call (covers a writer that goes straight to memory too), never after.
+static void out_ready(void* p, u32 len) {
+  os_sync_after_write(p, (s32)len);
+  os_sync_before_read(p, (s32)len);
+}
+
 static s32 ioctl_sync(s32 req, void* in, u32 inlen, void* out, u32 outlen) {
   if (in) os_sync_after_write(in, (s32)inlen);
-  if (out) os_sync_after_write(out, (s32)outlen);
-  s32 r = os_ioctl(s_top, req, in, (s32)inlen, out, (s32)outlen);
-  if (out) os_sync_before_read(out, (s32)outlen);
-  return r;
+  if (out) out_ready(out, outlen);
+  return os_ioctl(s_top, req, in, (s32)inlen, out, (s32)outlen);
 }
 
 static void make_addr(u8* a, u32 ip, u16 port) {
@@ -146,14 +172,11 @@ static s32 so_recvfrom(s32 s, u8* buf, u32 len, u8* from) {
   if (from) {
     memset(from, 0, 8);
     from[0] = 8;
-    os_sync_after_write(from, 8);
+    out_ready(from, 8);
   }
   os_sync_after_write(s_params, 8);
-  os_sync_after_write(buf, (s32)len);
-  s32 r = os_ioctlv(s_top, SOV_RECVFROM, 1, 2, v);
-  os_sync_before_read(buf, (s32)len);
-  if (from) os_sync_before_read(from, 8);
-  return r;
+  out_ready(buf, len);
+  return os_ioctlv(s_top, SOV_RECVFROM, 1, 2, v);
 }
 
 static s32 so_sendto_on(s32 fd, u32* params, s32 s, const u8* buf, u32 len, const u8* to) {
@@ -182,9 +205,8 @@ static bool net_startup(void) {
   s32 fd = os_open("/dev/net/kd/request", 0);
   if (fd >= 0) {
     for (int i = 0; i < 50; i++) {
-      os_sync_after_write(s_kd, 32);
+      out_ready(s_kd, 32);
       s32 r = os_ioctl(fd, 6, 0, 0, s_kd, 32);
-      os_sync_before_read(s_kd, 32);
       s32 res = (s32)((s_kd[0] << 24) | (s_kd[1] << 16) | (s_kd[2] << 8) | s_kd[3]);
       if (r == 0 && res == -29) {
         sleep_ms(100);
@@ -325,6 +347,12 @@ static u32 tx_thread(void* arg) {
       continue;
     }
     errors = 0;
+    if (s_released) {  // the game has exited: send nothing, and let go of our handle
+      ring_clear_from_consumer(&g_tx);
+      if (s_tx_top >= 0 && s_tx_top != s_top) os_close(s_tx_top);
+      s_tx_top = -1;
+      continue;
+    }
     s32 c = s_client;
     if (c < 0) {
       ring_clear_from_consumer(&g_tx);  // nobody to send to
@@ -411,6 +439,10 @@ static void serve(void) {
   u32 last_heard = g_now_ms;
   int poll_errors = 0, recv_errors = 0;
   for (;;) {
+    if (leaving()) {
+      sky_log("net: the game is exiting; releasing the network");
+      break;
+    }
     u32 n = 0;
     s_poll[n].socket = lsock, s_poll[n].events = POLL_IN, s_poll[n++].revents = 0;
     s_poll[n].socket = usock, s_poll[n].events = POLL_IN, s_poll[n++].revents = 0;
@@ -500,6 +532,25 @@ out:
   if (usock >= 0) so_close(usock);
 }
 
+// Hand the network back: sockets are already closed (serve() closes them on its way out); tell
+// KD we're done with it (the matching call to the start-up in net_startup), and close our handle.
+static void release_network(void) {
+  s_client = -1;
+  s_net_gen++;
+  if (g_tx_queue >= 0) os_message_queue_send(g_tx_queue, 3, 1);  // the send thread drops its handle
+  s32 fd = os_open("/dev/net/kd/request", 0);
+  if (fd >= 0) {
+    out_ready(s_kd, 32);
+    s32 r = os_ioctl(fd, 7, 0, 0, s_kd, 32);  // NWC24 cleanup socket
+    os_close(fd);
+    sky_log("net: network released (KD cleanup %d)", r);
+  }
+  if (s_top >= 0) {
+    os_close(s_top);
+    s_top = -1;
+  }
+}
+
 void net_thread_main(void) {
   s_queue = os_message_queue_create(s_queue_storage, 8);
   os_create_timer(10000, 10000, s_queue, 1);
@@ -509,6 +560,14 @@ void net_thread_main(void) {
 
   sleep_ms(500);
   for (;;) {
+    if (leaving()) {
+      release_network();
+      s_released = true;
+      while (s_leave_pending) sleep_ms(50);
+      s_released = false;
+      sky_log("net: the game is back; starting the network again");
+      continue;
+    }
     if (s_top >= 0 || net_startup()) serve();
     if (s_full_restart && s_top >= 0) {
       s_full_restart = false;

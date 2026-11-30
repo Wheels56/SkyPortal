@@ -74,6 +74,7 @@ static void release_devchange(void) {
 void hid4_close(void) {
   cancel_pending_in();
   release_devchange();
+  plat_game_leaving();
   s_changes_pending = true;  // a later open gets the device list straight away
   s_attached = false;
 }
@@ -159,6 +160,7 @@ void hid4_ioctl(ipcmessage* m, u32 now_ms) {
       if (s_devchange) plat_reply(s_devchange, IPC_EINVAL);  // replaced by a newer hook
       s_devchange = m;
       s_attached = true;
+      plat_game_back();
       if (s_changes_pending || s_shut_down) {
         s_changes_pending = false;
         s_shut_down = false;
@@ -175,6 +177,9 @@ void hid4_ioctl(ipcmessage* m, u32 now_ms) {
         plat_reply(d, -1);
         s_shut_down = true;
       }
+      cancel_pending_in();   // the device is going away: no read may be left waiting
+      s_attached = false;
+      plat_game_leaving();   // and the network is released before the Wii shuts down
       plat_reply(m, IPC_OK);
       return;
     case HID4_CANCELINTERRUPT: {

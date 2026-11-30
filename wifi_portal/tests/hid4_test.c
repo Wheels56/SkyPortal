@@ -24,6 +24,9 @@ void plat_ppc_read(void* dst, u32 a, u32 len) { memcpy(dst, ppc_mem + (a & 0xFFF
 void plat_ppc_write(u32 a, const void* src, u32 len) { memcpy(ppc_mem + (a & 0xFFFF), src, len); }
 void plat_inval(void* p, u32 len) {}
 void plat_flush(void* p, u32 len) {}
+static int s_leaving, s_back;
+void plat_game_leaving(void) { s_leaving++; }
+void plat_game_back(void) { s_back++; }
 void portal_on_write(uint8_t slot, uint8_t block, const uint8_t* d) {}
 void portal_on_led(uint8_t side, uint8_t r, uint8_t g, uint8_t b) {}
 void portal_on_active(bool a) {}
@@ -235,11 +238,13 @@ int main(void) {
   hid4_ioctl(m, now);
   CHECK(last_result(hook) == -1 && rbe32(list2) == 0xFFFFFFFF, "shutdown releases devchange hook");
   CHECK(last_result(m) == 0, "shutdown result");
+  CHECK(s_leaving == 1, "shutdown releases the network (the Wii waits for it on exit)");
 
   // After shutdown, GetDeviceChange answers immediately again
   m = ioctl_msg(HID4_GETDEVICECHANGE, 0, 0, calloc(1, 0x600), 0x600);
   hid4_ioctl(m, now);
   CHECK(last_result(m) == 0, "devchange after shutdown");
+  CHECK(s_back >= 1, "the game coming back brings the network back");
 
   // Game exit: it closes /dev/usb/hid with a device-change hook and a report
   // read still pending. Both must be answered, or the console hangs on exit.
@@ -256,6 +261,7 @@ int main(void) {
   CHECK(last_result(exit_hook) == -1 && rbe32(hook_buf) == 0xFFFFFFFF, "close releases the hook");
   CHECK(last_result(exit_in) == -7022, "close cancels the pending read");
   CHECK(hid4_pending_in() == 0 && !hid4_game_attached(), "nothing left pending after close");
+  CHECK(s_leaving == 2, "close releases the network too");
   for (int i = 0; i < 50; i++) {
     now += 2;
     hid4_pump(now);

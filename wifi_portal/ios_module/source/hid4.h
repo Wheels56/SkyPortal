@@ -43,6 +43,10 @@ void plat_ppc_read(void* dst, u32 ppc_addr, u32 len);
 void plat_ppc_write(u32 ppc_addr, const void* src, u32 len);
 void plat_inval(void* p, u32 len);  // before reading an IPC buffer
 void plat_flush(void* p, u32 len);  // after writing an IPC buffer
+// The game is letting go of the portal (Shutdown or close: it is exiting). The module must
+// release the network now: the Wii's shutdown waits for every network user to finish.
+void plat_game_leaving(void);
+void plat_game_back(void);  // the game is using the portal again
 
 // Writes the 0x44-byte device block + 0xFFFFFFFF terminator (72 bytes).
 void hid4_build_device_list(u8* out);

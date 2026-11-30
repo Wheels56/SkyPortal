@@ -25,6 +25,7 @@ s32 g_main_queue = -1;
 s32 g_main_thread = -1;
 
 static u32 s_queue_storage[64] ALIGNED(32);
+static u32 s_open_count;  // handles open on /dev/usb/hid (the game may hold several)
 static u32 s_tick_cookie;
 static u32 s_now_ms;
 static u8 s_net_stack[0x3000] ALIGNED(32);
@@ -76,6 +77,9 @@ void plat_ppc_read(void* dst, u32 ppc_addr, u32 len) { swi_umemcpy(dst, ppc_phys
 void plat_ppc_write(u32 ppc_addr, const void* src, u32 len) {
   swi_memcpy(ppc_phys(ppc_addr), src, (s32)len);
 }
+
+void plat_game_leaving(void) { net_release(); }
+void plat_game_back(void) { net_resume(); }
 
 // --- link.c glue --------------------------------------------------------------
 bool link_tx(const uint8_t* data, uint16_t len) { return ring_write(&g_tx, data, len) == len; }
@@ -163,11 +167,19 @@ int main(void) {
     ipcmessage* m = (ipcmessage*)msg;
     switch (m->command) {
       case IOS_OPEN:
-        if (sky_strcmp(m->open.device, "/dev/usb/hid") == 0) plat_reply(m, 0);
-        else plat_reply(m, IPC_ENOENT);
+        if (sky_strcmp(m->open.device, "/dev/usb/hid") == 0) {
+          s_open_count++;
+          plat_game_back();  // (a close-and-reopen while playing is not an exit)
+          plat_reply(m, 0);
+        } else {
+          plat_reply(m, IPC_ENOENT);
+        }
         break;
       case IOS_CLOSE:
-        hid4_close();  // answer pending requests first, or the Wii hangs on exit
+        if (s_open_count) s_open_count--;
+        // Answer pending requests first, or the Wii hangs on exit. Only the last handle closing
+        // means the game has let go (hid4_close also starts the network release).
+        if (s_open_count == 0) hid4_close();
         plat_reply(m, 0);
         break;
       case IOS_IOCTL:

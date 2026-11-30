@@ -26,6 +26,8 @@ extern s32 g_main_thread;
 extern u8 __sky_start[], __sky_end[];
 
 void net_thread_main(void);
+void net_release(void);  // the game is exiting: close sockets, end KD socket use, close handles
+void net_resume(void);   // the game is using the portal again: bring the network back
 void takeover_run(void);
 
 #endif
