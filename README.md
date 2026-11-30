@@ -6,6 +6,10 @@ Keep your figures as dump files and put them on a virtual portal from a
 desktop app. The game reads them and saves progress back to them, exactly as
 it does with real figures.
 
+![SkyPortal running on a real Wii: a figure is dragged onto the portal in the app and appears in Spyro's Adventure](docs/demo.gif)
+
+*On a real Wii over Wi-Fi: drag a figure onto the portal and it's in the game.*
+
 ![SkyPortal](docs/screenshot.png)
 
 ## Two ways to connect
