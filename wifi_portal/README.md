@@ -62,7 +62,7 @@ Every other game keeps using your usual cIOS.
 2. In the connection list at the top choose **Wii over Wi-Fi (find automatically)**, then click **Connect**. If Windows Firewall asks, allow SkyPortal on **private networks**. The status shows *looking for the Wii…*. That's expected, because the module only runs while a game that uses cIOS 247 is running.
 3. On the Wii, start the Skylanders game from USB Loader GX.
 4. Within about 10 seconds the status pills show **Wii over Wi-Fi · module 2.0**, and *Game has the portal open* once the game starts using it. Open **Activity** at the bottom to see the log; lines starting with `Wii:` come from the Wii itself.
-5. Put figures on the portal: double-click them in the collection, drag them onto the portal, or create blank ones. Game saves are written back to your figure files, with backups in `backups\` next to each file.
+5. Put figures on the portal by dragging them from the collection (or from Explorer) onto it; drag one you don't own to create a blank figure. Drag a figure off the portal to take it off. Game saves are written back to your figure files, with backups in `backups\` next to each file.
 
 When the game exits or restarts, the Wii reloads its system software, the connection drops, and the app reconnects by itself. Figures you placed are sent again automatically.
 

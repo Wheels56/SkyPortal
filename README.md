@@ -29,7 +29,7 @@ which follows Dolphin's proven emulation of the real portal.
   Drag across the portal to swap players.
 - **One connection button** in the top bar shows what's connected, and its menu chooses how (Wii over Wi-Fi, a Pico on a COM port, or the demo).
 - **A second, smaller portal for traps, items and vehicles,** on the next island. Switching the collection's tab pans the view across to it and back; drop a trap, item or vehicle anywhere and it goes there (up to three at once).
-- **Collection grid** in two halves, *Skylanders* and *Traps, items & vehicles* (switching halves pans to the matching portal), with filters modelled on Dolphin's Skylanders Manager. Each character has one tile; choosing one with several versions (Series 2, Legendary, LightCore, chase variants...) lists them to pick from. Filter by game, element and figure type, and search by name or file. Figures on the portal glow in their element's colour. Untick *Only figures I have* to browse all 597 figures (Spyro's Adventure to Imaginators); double-clicking one you don't have creates a **blank figure** for it.
+- **Collection grid** in two halves, *Skylanders* and *Traps, items & vehicles* (switching halves pans to the matching portal), with filters modelled on Dolphin's Skylanders Manager. Each character has one tile; choosing one with several versions (Series 2, Legendary, LightCore, chase variants...) lists them to pick from. Filter by game, element and figure type, and search by name or file. Figures on the portal glow in their element's colour. Untick *Only figures I have* to browse all 597 figures (Spyro's Adventure to Imaginators); dragging one you don't have onto the portal offers to create a **blank figure** for it.
 - **Figure bar.** Under the portal, the selected figure's saved data, decoded from the tag: gold, level, play time and nickname, plus how often the game saved to it this session.
 - **Safe saving.** Every save the game makes goes straight into the figure's file. The original is backed up to `backups/` the first time it changes in a session.
 - **Wi-Fi auto-discovery and reconnect.** The Wii reloads its system software whenever a game starts or exits; the app reconnects by itself and re-sends your figures.
@@ -59,6 +59,21 @@ Nunito, Bungee and IM FELL English (SIL Open Font License) and Luckiest Guy (Apa
 re-renders the screenshot from demo mode with blank figures.
 If your figure folder has element emblem images, SkyPortal uses them instead (⚙ → *Element icons*). It looks for files named like `Skylanders Imaginators\Fire\FireSymbolSkylanders.png`, or you can choose any folder with `Fire.png`, `Water.png` and so on. These images stay on your PC and are never part of the project.
 
+## Before you start
+
+> **Read this first.** SkyPortal's Wi-Fi version installs an extra cIOS on your Wii. That's a routine
+> homebrew step, but as with any cIOS install, have a way back before you begin.
+
+- **A softmodded Wii with a safety net:** follow [wii.hacks.guide](https://wii.hacks.guide) all the way through, including **BootMii** (with a **NAND backup** saved somewhere off the SD card) and **Priiloader**.
+- **A regular Wii or Wii Family Edition.** Not the Wii U's vWii, and not the Wii mini (it has no Wi-Fi).
+- **What it changes:** one new cIOS in the unused **slot 247**. Your System Menu and your existing cIOS slots 248–251 are not touched, and nothing else is written to the Wii. To undo it, point your games back at IOS 249; slot 247 does nothing unless a game is set to use it.
+- **Network:** the Wii and the PC on the same network, with the Wii on **2.4 GHz** Wi-Fi (it can't use 5 GHz).
+- **Your games** loading from **USB Loader GX** (so you can choose each game's IOS).
+- **Figures:** dumps of figures you own (`.sky`, `.bin`, `.dmp` or `.dump`), or blank figures the app creates. SkyPortal never includes or downloads figure data.
+- **Windows 10 or 11** for `SkyPortal.exe`. It isn't code-signed, so SmartScreen may warn: choose *More info → Run anyway*. (On Linux or macOS, run it from source; see below.)
+
+**What's been tested:** the Wi-Fi version on a real Wii with *Skylanders: Spyro's Adventure*. The other Wii Skylanders games use the same portal interface and are expected to work, but haven't been confirmed yet; reports are very welcome. The USB (Pico) version is built and tested on a PC but not yet on hardware.
+
 ## Getting it
 
 Download `SkyPortal.exe` (Windows) and the files for your connection type from
@@ -69,6 +84,38 @@ You need dumps of figures you own (`.sky`, `.bin` or `.dmp`; the format Dolphin
 and RPCS3 use), or you can create blank figures in the app. **Figure dumps and
 Nintendo IOS files are not included and must never be committed to this
 repository.**
+
+## Troubleshooting
+
+Start with the log: open **Activity** at the bottom of the app (lines starting with `Wii:` come from the
+Wii itself), or **⚙ → Open log folder** for the full log file. The [Wi-Fi guide](wifi_portal/README.md#what-to-look-for-in-the-log)
+explains the important lines.
+
+**The app says "Looking for the Wii…" and never connects**
+- The module only runs while a game is running on **cIOS 247**. Start the game from USB Loader GX first, and check its *Game IOS* is set to **247**.
+- Allow SkyPortal through Windows Firewall on **private networks**. If you clicked "Cancel" at the prompt, allow it in *Windows Security → Firewall → Allow an app*.
+- Check the PC and the Wii are on the same network (not a guest network, which usually blocks devices from seeing each other).
+- Some routers block the broadcast SkyPortal uses to find the Wii. Use **⚙ → Wii connection… → Connect to this IP address** with the Wii's address from your router's device list.
+
+**The game asks you to connect the portal, or doesn't react to figures**
+- Check the game's *Game IOS* is **247**, and that the cIOS was installed with **base 56** (other bases don't have the USB interface the games use).
+- In the log, look for `Wii: takeover: OK…`. If you see `takeover: FAILED`, please open an issue with the log.
+- Make sure the figure is actually on the portal in the app (it stands on the platform, and the platform glows in its element's colour).
+
+**The Wii freezes or shows a black screen when the game starts**
+Hold the power button to turn it off; this is fully recoverable, since nothing is written to the Wii's storage. Set the game's *Game IOS* back to **249**, and please open an issue with what happened and the log.
+
+**The connection keeps dropping**
+Short drops reconnect on their own and your figures are sent again. If it happens often, see [If the Wi-Fi connection drops](wifi_portal/README.md#if-the-wi-fi-connection-drops) (use 2.4 GHz, move the Wii closer to the router, put the PC on Ethernet, or use a Wii USB LAN adapter).
+
+**A figure shows as "Unknown figure" or "(variant ….)"**
+SkyPortal identifies figures by the ID and variant stored in the dump. "Unknown" means the ID isn't in the catalogue; a variant number in brackets means a print the catalogue doesn't list, shown as its character's plainest version. Both still work in the game. If the log warns about a **bad header checksum**, the dump itself is damaged and the game may reject it.
+
+**My saves didn't appear in the figure file**
+Saves are written to the figure file as the game makes them, and the original is backed up to `backups\` next to it the first time it changes. Check the file isn't read-only (for example in a synced or protected folder), and that you weren't in **demo mode**, which never writes to your files.
+
+**Reporting a problem**
+Open an [issue](../../issues) with: your Wii model, the game, the cIOS slot and base, your connection type (Wi-Fi or Pico), what happened, and the log file from **⚙ → Open log folder**. Please don't attach figure dumps.
 
 ## Building from source
 
@@ -86,8 +133,9 @@ python -m unittest discover -s tests -v
 # Windows exe
 python -m pip install pyinstaller
 python -m PyInstaller --onefile --windowed --name SkyPortal --icon assets/skyportal.ico `
-  --add-data "skyportal/figure_db.json;skyportal" --add-data "skyportal/ui/fonts;skyportal/ui/fonts" `
-  --add-data "skyportal/ui/photos;skyportal/ui/photos" SkyPortal.pyw
+  --add-data "skyportal/figure_db.json;skyportal" --add-data "skyportal/THIRD_PARTY.md;skyportal" `
+  --add-data "skyportal/ui/fonts;skyportal/ui/fonts" --add-data "skyportal/ui/photos;skyportal/ui/photos" `
+  --add-data "skyportal/ui/art;skyportal/ui/art" --add-data "skyportal/ui/stage;skyportal/ui/stage" SkyPortal.pyw
 ```
 
 Firmware and the Wii module need an Arm GCC toolchain. Put the
@@ -103,11 +151,13 @@ Firmware and the Wii module need an Arm GCC toolchain. Put the
 pc_app/skyportal/        the PC app (Python, PySide6/Qt)
   controller.py          app logic: connections, slots, saving, sync
   ui/                    Qt interface: portal view, collection, figure card, theme, artwork
-  figures.py             figure dumps, IDs, creating blank figures
+  figures.py             figure dumps, IDs and variants, trap contents, creating blank figures
   figstats.py            decoding saved data (AES, as in Dolphin)
   link.py                bridge protocol client (serial + Wi-Fi), Wii discovery
   sim.py                 simulated bridge / Wii / game (demo mode + tests)
-  figure_db.json         figure IDs and names (from Dolphin)
+  figure_db.json         the figure catalogue (from Core of Light; see THIRD_PARTY.md)
+  ui/stage/, ui/art/     the stage and figure/element art rendered in Blender
+pc_app/tools/blender/    the Blender scripts that build the portal, islands, icons and stage
 firmware/src/            Raspberry Pi Pico firmware (C, pico-sdk + TinyUSB)
   portal.c, link.c       portal protocol + PC link (shared with the Wii module)
 wifi_portal/ios_module/  the SKYPORTAL cIOS module (C, ARM, runs inside IOS56)
