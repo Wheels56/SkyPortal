@@ -27,6 +27,8 @@ void plat_flush(void* p, u32 len) {}
 static int s_leaving, s_back;
 void plat_game_leaving(void) { s_leaving++; }
 void plat_game_back(void) { s_back++; }
+static int s_shutdowns;
+void plat_game_shutdown(void) { s_shutdowns++; }
 void portal_on_write(uint8_t slot, uint8_t block, const uint8_t* d) {}
 void portal_on_led(uint8_t side, uint8_t r, uint8_t g, uint8_t b) {}
 void portal_on_active(bool a) {}
@@ -239,6 +241,7 @@ int main(void) {
   CHECK(last_result(hook) == -1 && rbe32(list2) == 0xFFFFFFFF, "shutdown releases devchange hook");
   CHECK(last_result(m) == 0, "shutdown result");
   CHECK(s_leaving == 1, "shutdown releases the network (the Wii waits for it on exit)");
+  CHECK(s_shutdowns == 1, "shutdown is reported, so a Reset can be told apart from a close");
 
   // After shutdown, GetDeviceChange answers immediately again
   m = ioctl_msg(HID4_GETDEVICECHANGE, 0, 0, calloc(1, 0x600), 0x600);

@@ -28,6 +28,14 @@ extern u8 __sky_start[], __sky_end[];
 void net_thread_main(void);
 void net_release(void);  // the game is exiting: close sockets, end KD socket use, close handles
 void net_resume(void);   // the game is using the portal again: bring the network back
+void net_game_shutdown(void);  // the game sent Shutdown: check the network once it comes back
+void plat_game_id_check(const char* when);  // probe: log game ID changes
+
+// Network status on the disc-slot light (MLOAD's LED calls), readable when the app can't connect:
+// on = not connected to the app (starting Wi-Fi or waiting), off = connected. (It blinked before:
+// see led_tick in main.c.)
+enum { LED_OFF, LED_STARTING, LED_WAITING };
+void sky_led(u32 mode);
 void takeover_run(void);
 
 #endif

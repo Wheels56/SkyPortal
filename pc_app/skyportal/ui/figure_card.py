@@ -129,6 +129,9 @@ class FigureCard(QFrame):
         nick = stats.nickname if stats and stats.nickname and stats.nickname != info.name else ""
         self.meta.setText(describe(info) + (f", nicknamed “{nick}”" if nick else ""))
         state = f"On the portal for Player {index + 1}"
+        if getattr(slot, "lift_pending", ""):
+            state = "Waiting for the game to save before taking it off"
+            self.meta.setText(state + "…")
         self.name.setToolTip(f"{state}\n{slot.path}" + (f"\nLast placed: {stats.last_placed}" if stats else ""))
         if stats:
             self.st_gold.set(f"{stats.money:,}")

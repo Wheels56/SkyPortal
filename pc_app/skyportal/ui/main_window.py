@@ -390,7 +390,7 @@ class MainWindow(QMainWindow):
         self.portal.slotSelected.connect(self._select)
         self.portal.figureDropped.connect(self._drop)
         self.portal.slotMoved.connect(self._move)
-        self.portal.removeRequested.connect(self.c.clear)
+        self.portal.removeRequested.connect(self.c.take_off)
         self.portal.contextRequested.connect(self._slot_menu)
         stage.addWidget(self.portal, 1)
         self.card = FigureCard()

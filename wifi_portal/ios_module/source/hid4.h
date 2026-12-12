@@ -47,6 +47,7 @@ void plat_flush(void* p, u32 len);  // after writing an IPC buffer
 // release the network now: the Wii's shutdown waits for every network user to finish.
 void plat_game_leaving(void);
 void plat_game_back(void);  // the game is using the portal again
+void plat_game_shutdown(void);  // the game sent Shutdown (HOME Menu Reset, or exiting)
 
 // Writes the 0x44-byte device block + 0xFFFFFFFF terminator (72 bytes).
 void hid4_build_device_list(u8* out);

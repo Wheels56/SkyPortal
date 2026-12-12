@@ -179,6 +179,7 @@ void hid4_ioctl(ipcmessage* m, u32 now_ms) {
       }
       cancel_pending_in();   // the device is going away: no read may be left waiting
       s_attached = false;
+      plat_game_shutdown();  // (it may be a Reset: the game then boots again with us still here)
       plat_game_leaving();   // and the network is released before the Wii shuts down
       plat_reply(m, IPC_OK);
       return;

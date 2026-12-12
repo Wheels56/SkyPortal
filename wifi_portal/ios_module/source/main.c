@@ -69,6 +69,65 @@ void sky_log(const char* fmt, ...) {
 // --- platform hooks used by hid4.c ------------------------------------------
 void plat_reply(ipcmessage* msg, s32 result) { os_message_queue_ack(msg, result); }
 void plat_inval(void* p, u32 len) { os_sync_before_read(p, (s32)len); }
+
+static volatile u32 s_led_mode;
+void sky_led(u32 mode) { s_led_mode = mode; }
+// Steady light, no blinking: each change is an MLOAD call into the kernel, and while the light
+// blinked (slow blink, waiting for the app after a drop) the game's music stuttered in time with
+// it on a real Wii. On = not connected to the app, off = connected.
+static void led_tick(void) {  // main thread: only calls MLOAD when the light changes
+  static bool lit;
+  bool want = s_led_mode != LED_OFF;
+  if (want != lit) {
+    lit = want;
+    Swi_MLoad(want ? 128 : 129, 0, 0, 0);  // disc-slot LED on / off
+  }
+}
+
+// Which game is running: the loader puts the disc's 6-character game ID (e.g. "SSPE52") at the
+// start of MEM1 before booting it. Plain read with a cache invalidate, as the d2x ra-module does.
+static void read_game_id(char id[7], u8* disc, u8* ver) {
+  u32 base = 0x00000000;
+  __asm__("" : "+r"(base));  // hide the zero address, or GCC treats the read as a null access
+  volatile u8* mem1 = (volatile u8*)base;
+  os_sync_before_read((void*)mem1, 32);
+  for (int i = 0; i < 6; i++) {
+    u8 c = mem1[i];
+    id[i] = (c >= 0x20 && c < 0x7F) ? (char)c : '?';
+  }
+  id[6] = 0;
+  *disc = mem1[6];
+  *ver = mem1[7];
+}
+
+static char s_last_id[7];
+static u8 s_last_disc, s_last_ver;
+static bool s_id_read;
+
+// Logged once per start (each game boot or HOME Reset reloads IOS, which restarts this module).
+static void log_game_id(void) {
+  if (s_id_read) return;
+  s_id_read = true;
+  read_game_id(s_last_id, &s_last_disc, &s_last_ver);
+  sky_log("Game ID %s (disc %u, version %u)", s_last_id, (u32)s_last_disc, (u32)s_last_ver);
+}
+
+// Probe: does the game ID change when the game exits or resets, early enough to tell us? Logs
+// any change; with `when`, also logs the current ID (e.g. at the moment the network is released).
+void plat_game_id_check(const char* when) {
+  if (!s_id_read) return;
+  char id[7];
+  u8 disc, ver;
+  read_game_id(id, &disc, &ver);
+  if (sky_strcmp(id, s_last_id) != 0 || disc != s_last_disc || ver != s_last_ver) {
+    sky_log("probe: game ID changed %s -> %s (disc %u, version %u)", s_last_id, id, (u32)disc, (u32)ver);
+    for (int i = 0; i < 7; i++) s_last_id[i] = id[i];
+    s_last_disc = disc;
+    s_last_ver = ver;
+  } else if (when) {
+    sky_log("probe: game ID still %s %s", id, when);
+  }
+}
 void plat_flush(void* p, u32 len) { os_sync_after_write(p, (s32)len); }
 // HIDv4 request blocks carry PPC virtual addresses (0x8/0x9/0xC/0xD...);
 // translate to physical and copy with MLOAD's privileged, cache-aware memcpy.
@@ -80,6 +139,10 @@ void plat_ppc_write(u32 ppc_addr, const void* src, u32 len) {
 
 void plat_game_leaving(void) { net_release(); }
 void plat_game_back(void) { net_resume(); }
+void plat_game_shutdown(void) {
+  sky_log("Game shut the portal down (Reset or exit)");
+  net_game_shutdown();
+}
 
 // --- link.c glue --------------------------------------------------------------
 bool link_tx(const uint8_t* data, uint16_t len) { return ring_write(&g_tx, data, len) == len; }
@@ -126,6 +189,7 @@ static void on_tick(void) {
     if (attached) sky_log("Game opened the portal");
   }
   hid4_pump(s_now_ms);
+  led_tick();
   if (g_tx_queue >= 0 && ring_used(&g_tx)) os_message_queue_send(g_tx_queue, 2, 1);  // wake the send thread
 }
 
@@ -168,6 +232,7 @@ int main(void) {
     switch (m->command) {
       case IOS_OPEN:
         if (sky_strcmp(m->open.device, "/dev/usb/hid") == 0) {
+          log_game_id();
           s_open_count++;
           plat_game_back();  // (a close-and-reopen while playing is not an exit)
           plat_reply(m, 0);

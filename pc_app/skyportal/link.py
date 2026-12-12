@@ -99,7 +99,7 @@ class TcpTransport:
         self._sock = sock
 
     @classmethod
-    def connect(cls, url: str, timeout: float = 2.5) -> "TcpTransport":
+    def connect(cls, url: str, timeout: float = 1.5) -> "TcpTransport":  # a LAN answers in ms
         import socket
 
         host, _, port = url[len("socket://"):].rpartition(":")
@@ -354,8 +354,10 @@ def _broadcast_addresses() -> list[str]:
 
 
 def discover_wii(timeout: float = 1.2, port: int = WII_UDP_PORT,
-                 targets: list[str] | None = None) -> list[WiiFound]:
-    """Broadcast 'SKYPORTAL?' and collect replies from Wii consoles running the module."""
+                 targets: list[str] | None = None, also: tuple[str, ...] = ()) -> list[WiiFound]:
+    """Broadcast 'SKYPORTAL?' and collect replies from Wii consoles running the module. `also`:
+    addresses asked directly as well (the Wii's last address: on a real network the Wii answered
+    a direct search while broadcasts went unanswered)."""
     import socket
 
     found: dict[str, WiiFound] = {}
@@ -363,7 +365,7 @@ def discover_wii(timeout: float = 1.2, port: int = WII_UDP_PORT,
     try:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         s.bind(("", 0))
-        for addr in targets or _broadcast_addresses():
+        for addr in list(targets or _broadcast_addresses()) + list(also):
             try:
                 s.sendto(b"SKYPORTAL?", (addr, port))
             except OSError:

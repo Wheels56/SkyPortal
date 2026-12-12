@@ -42,10 +42,20 @@ def valid_ip(ip: str) -> bool:
     return len(parts) == 4 and all(x.isdigit() and 0 <= int(x) < 256 for x in parts)
 RETRY_SECONDS = 3.0                 # slowest retry while waiting for the Wii
 RETRY_STEPS = (0.5, 1.0, 2.0)       # quick retries right after a drop
+RETRY_AFTER_DROP = 1.0              # ...then this often for DROP_FAST_WINDOW s after a drop
+DROP_FAST_WINDOW = 90.0             # (the Wii's network came back ~30 s after a reset)
 HEARTBEAT_SECONDS = 2.0             # Wi-Fi: ping the Wii this often...
 HEARTBEAT_MISSES = 3                # ...and reconnect after this many missed replies
 LOG_FILES_KEPT = 10
 AUTOSAVE_DELAY = 0.7
+# Taking a figure off waits for the game to save it first: the game saves a figure only now and
+# then (every 30-60 s on a real Wii), and anything since its last save is lost when the figure
+# leaves the portal, as on a real portal. SAVE_SETTLE: a save is a quick burst of writes (two in
+# the same second on a real Wii), so take it off once the burst is over. JUST_SAVED: taking a
+# figure off this soon after a save needs no wait. LIFT_WAIT_MAX: give up (nothing new to save).
+SAVE_SETTLE = 0.5
+JUST_SAVED = 3.0
+LIFT_WAIT_MAX = 60.0
 
 
 def app_dir() -> Path:
@@ -75,6 +85,9 @@ class Slot:
     backed_up: bool = False
     writes: int = 0
     last_write: float = field(default=0.0)
+    lift_pending: str = ""       # "lift" or "remove": waiting for the game to save first
+    lift_asked: float = 0.0      # when it was asked for (monotonic)
+    lift_writes: int = 0         # writes seen when it was asked for
 
     @property
     def empty(self) -> bool:
@@ -130,11 +143,13 @@ class Controller:
         self._jobs: queue.Queue = queue.Queue()
         self._retry_at = 0.0
         self._retry_n = 0
+        self._drop_at = 0.0  # when the Wi-Fi link last dropped (monotonic)
         self._waiting_logged = False
         self.drops = 0                 # Wi-Fi connection drops this session
         self._connected_at = 0.0
         self._log_path = self._init_log()
         self._next_autosave = 0.0
+        self._unsaved: dict[int, Slot] = {}  # slot -> figure taken off while disconnected
         self.library = Path(self.settings.data.get("library") or default_library())
         if not self.library.exists():
             self.library = default_library()
@@ -197,6 +212,7 @@ class Controller:
             self._retry_at = 0.0
             if self.want_wifi and not self.bridge:
                 self.connect(self.target, quiet=True)
+        self._check_pending_lifts(now)
         if now >= self._next_autosave:
             self._next_autosave = now + 1.0
             for i, s in enumerate(self.slots):
@@ -295,26 +311,75 @@ class Controller:
             return
         a, b = self.slots[src], self.slots[dst]
         self.slots[src], self.slots[dst] = b, a
-        for i in (src, dst):
+        for i, prev in ((src, a), (dst, b)):
             s = self.slots[i]
+            keep = prev if prev.path and prev.placed else None
             if s.path and s.placed:
-                self._send_load(i)
+                self._send_load(i, save_first=keep)
             else:
-                self._send_remove(i)
+                self._send_remove(i, save_first=keep)
         self._save_slot_settings()
         self._emit("slots")
+
+    def _wait_for_save(self, slot: int, kind: str) -> bool:
+        """Hold a lift-off until the game saves the figure. True: now waiting. Asking again while
+        waiting takes it off at once."""
+        s = self.slots[slot]
+        if s.lift_pending:
+            s.lift_pending = ""
+            return False
+        if not (self.bridge and self.active and s.placed and s.path) or self.demo:
+            return False
+        if s.writes and time.monotonic() - s.last_write < JUST_SAVED:
+            return False  # the game has just saved it
+        s.lift_pending, s.lift_asked, s.lift_writes = kind, time.monotonic(), s.writes
+        name = s.info.name if s.info else s.path.name
+        self.log(f"Waiting for the game to save {name} before taking it off (do it again to take it off now)")
+        self._emit("slots")
+        return True
+
+    def _check_pending_lifts(self, now: float) -> None:
+        for i, s in enumerate(self.slots):
+            if not s.lift_pending:
+                continue
+            saved = s.writes > s.lift_writes and now - s.last_write >= SAVE_SETTLE
+            gave_up = now - s.lift_asked >= LIFT_WAIT_MAX
+            lost = not self.bridge
+            if not (saved or gave_up or lost):
+                continue
+            kind, s.lift_pending = s.lift_pending, ""
+            name = s.info.name if s.info else s.path.name
+            if saved:
+                self.log(f"The game saved {name}")
+            elif gave_up:
+                self.log(f"No save from the game for {name} in {LIFT_WAIT_MAX:.0f} s; taking it off")
+            self.clear(i) if kind == "remove" else self.toggle(i)
+
+    def take_off(self, slot: int) -> None:
+        """The player takes a figure off (drags it off the portal): once the game has saved it."""
+        if self.slots[slot].empty or self._wait_for_save(slot, "remove"):
+            return
+        self.clear(slot)
+
+    def lift(self, slot: int) -> None:
+        """The player lifts a figure, keeping it in its spot: once the game has saved it."""
+        s = self.slots[slot]
+        if s.empty or not s.placed or self._wait_for_save(slot, "lift"):
+            return
+        self.toggle(slot)
 
     def toggle(self, slot: int) -> None:
         s = self.slots[slot]
         if s.empty:
             return
+        s.lift_pending = ""
         s.placed = not s.placed
         if s.placed:
             self.log(f"Put {s.info.name} back on the portal")
             self._send_load(slot)
         else:
             self.log(f"Lifted {s.info.name} off the portal")
-            self._send_remove(slot)
+            self._send_remove(slot, save_first=s)
         self._save_slot_settings()
         self._emit("slots")
 
@@ -322,13 +387,14 @@ class Controller:
         s = self.slots[slot]
         if s.empty:
             return
+        s.lift_pending = ""
         self._flush_slot(slot)
         was_placed = s.placed
         if was_placed and s.info is not None:
             self.log(f"Took {s.info.name} off the portal")
         self.slots[slot] = Slot()
         if was_placed:
-            self._send_remove(slot)
+            self._send_remove(slot, save_first=s)
         self._save_slot_settings()
         self._emit("slots")
 
@@ -360,7 +426,8 @@ class Controller:
         for i, s in enumerate(self.slots):
             if s.path and s.placed:
                 s.placed = False
-                self._send_remove(i)
+                s.lift_pending = ""
+                self._send_remove(i, save_first=s)
         self._save_slot_settings()
         self._emit("slots")
 
@@ -382,7 +449,9 @@ class Controller:
 
     # ------------------------------------------------------- write-back
     def _flush_slot(self, i: int) -> None:
-        s = self.slots[i]
+        self._flush(self.slots[i])
+
+    def _flush(self, s: Slot) -> None:
         if not (s.dirty and s.path and s.data is not None):
             return
         if self.demo:
@@ -508,7 +577,8 @@ class Controller:
                             except Exception:
                                 bridge = None
                         if bridge is None:
-                            found = L.discover_wii()
+                            last_ip = last[len("socket://"):].rpartition(":")[0] if last else ""
+                            found = L.discover_wii(also=(last_ip,) if last_ip else ())
                             if not found:
                                 raise ConnectionError("no Wii answered the network search")
                             target = found[0].url
@@ -557,6 +627,8 @@ class Controller:
 
     def _schedule_retry(self) -> None:
         delay = RETRY_STEPS[self._retry_n] if self._retry_n < len(RETRY_STEPS) else RETRY_SECONDS
+        if self._drop_at and time.monotonic() - self._drop_at < DROP_FAST_WINDOW:
+            delay = min(delay, RETRY_AFTER_DROP)
         self._retry_n += 1
         self._retry_at = time.monotonic() + delay
 
@@ -606,6 +678,10 @@ class Controller:
         if not b:
             return
         try:
+            unsaved, self._unsaved = self._unsaved, {}
+            for i, old in unsaved.items():  # figures taken off or moved while disconnected
+                if bridge_mask & (1 << i):
+                    self._save_from_bridge(b, i, old)
             for i, s in enumerate(self.slots):
                 on_bridge = bool(bridge_mask & (1 << i))
                 if s.path and s.placed:
@@ -618,6 +694,9 @@ class Controller:
                             continue
                     b.load(i, bytes(s.data))
                 elif on_bridge:
+                    # Lifted or taken off while disconnected (or when the app last closed): keep
+                    # what the game wrote to it, then take it off the Wii too.
+                    self._save_from_bridge(b, i, s if s.path else None)
                     b.remove(i)
             self._post(lambda: self.log("Portal synced"))
         except Exception as e:
@@ -652,16 +731,53 @@ class Controller:
         if b:
             self._jobs.put(lambda: self._safe(lambda: b.configure(int(interval_ms), bool(log_cmds))))
 
-    def _send_load(self, slot: int) -> None:
+    def _send_load(self, slot: int, save_first: Slot | None = None) -> None:
         b, s = self.bridge, self.slots[slot]
-        if b and s.data is not None:
-            data = bytes(s.data)
-            self._jobs.put(lambda: self._safe(lambda: b.load(slot, data), f"load slot {slot + 1}"))
+        if not b:
+            self._remember_unsaved(slot, save_first)
+        elif s.data is not None:
+            def job() -> None:
+                self._save_from_bridge(b, slot, save_first)
+                b.load(slot, bytes(s.data))
+            self._jobs.put(lambda: self._safe(job, f"load slot {slot + 1}"))
 
-    def _send_remove(self, slot: int) -> None:
+    def _send_remove(self, slot: int, save_first: Slot | None = None) -> None:
+        """Take a figure off the Wii's portal. `save_first` is the figure that was there: what the
+        game last wrote to it is read back from the Wii and saved before it goes, so progress
+        whose write events were lost (a Wi-Fi stall or drop) still reaches its file."""
         b = self.bridge
-        if b:
-            self._jobs.put(lambda: self._safe(lambda: b.remove(slot), f"remove slot {slot + 1}"))
+        if not b:
+            self._remember_unsaved(slot, save_first)
+            return
+        def job() -> None:
+            self._save_from_bridge(b, slot, save_first)
+            b.remove(slot)
+        self._jobs.put(lambda: self._safe(job, f"remove slot {slot + 1}"))
+
+    def _remember_unsaved(self, slot: int, s: Slot | None) -> None:
+        """Not connected: the Wii may hold newer data for this figure. Read it at the next sync."""
+        if s is not None and s.path is not None and s.data is not None:
+            self._unsaved.setdefault(slot, s)
+
+    def _save_from_bridge(self, b, slot: int, s: Slot | None) -> None:
+        """(Job thread.) Keep what the game last wrote to `slot` if it belongs to figure `s`."""
+        if s is None or s.path is None or s.data is None:
+            return
+        loaded, data = b.read(slot)
+        mine = bytes(s.data)
+        if not loaded or len(data) != len(mine) or F.read_ids(data) != F.read_ids(mine) or data[:4] != mine[:4]:
+            return
+        if data == mine:
+            return
+        s.data[:] = data
+        s.dirty = True
+        s.last_write = 0
+        name = s.info.name if s.info else s.path.name
+        def done() -> None:
+            self._flush(s)
+            self.log(f"Saved {name}'s latest progress from the Wii to {s.path.name}")
+            self._emit("slots")
+        self._post(done)
 
     def _safe(self, fn, what: str = "") -> None:
         try:
@@ -681,6 +797,7 @@ class Controller:
                 self.log(f"Wi-Fi link to the Wii dropped after {up:.0f} s ({reason}); reconnecting… "
                          f"[drop {self.drops} this session]")
                 self.disconnect(user=False, quiet=True)
+                self._drop_at = time.monotonic()
                 self._retry_n = 0
                 self._schedule_retry()
             else:
@@ -757,6 +874,20 @@ class Controller:
         return {"link": link, "game": game, "portal": portal}
 
     def close(self) -> None:
+        """App exit. Figures on the portal are taken off first (as if lifted from a real portal),
+        each saved from the Wii's copy on the way, so the game never keeps a figure the app has
+        stopped saving. Waits at most a few seconds for that."""
+        self._retry_at = 0.0
+        if self.bridge and any(s.path and s.placed for s in self.slots):
+            self.log("Closing: taking the figures off the portal")
+            self.lift_all()
+            done = threading.Event()
+            self._jobs.put(done.set)
+            deadline = time.monotonic() + 5
+            while not done.is_set() and time.monotonic() < deadline:
+                self.pump()
+                time.sleep(0.02)
+            self.pump()
         self.flush_all()
         self._save_slot_settings()
         if self.bridge:

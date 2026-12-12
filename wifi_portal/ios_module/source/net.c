@@ -65,8 +65,26 @@ void net_release(void) {
     s_leave_pending = true;
   }
 }
-void net_resume(void) { s_leave_pending = false; }
 static bool leaving(void) { return s_leave_pending && (u32)(g_now_ms - s_leave_at) >= LEAVE_GRACE_MS; }
+
+// Reset from the HOME Menu: the game shuts the portal down and boots again while this module keeps
+// running, and the Wii's network can be left in a state where our sockets look fine but nothing
+// reaches them (the app can then never reconnect). So after the game comes back from a Shutdown,
+// if nothing at all has arrived from the app within BACK_CHECK_MS (it pings every 2 s when
+// connected and searches every few seconds when not), the network is rebuilt from scratch once.
+#define BACK_CHECK_MS 6000
+static volatile bool s_game_shut_down;  // HID Shutdown seen: the game is resetting or exiting
+static volatile bool s_check_back;      // the game came back after a Shutdown: check on the app
+static volatile u32 s_back_at;
+void net_game_shutdown(void) { s_game_shut_down = true; }
+void net_resume(void) {
+  s_leave_pending = false;
+  if (s_game_shut_down) {
+    s_game_shut_down = false;
+    s_back_at = g_now_ms;
+    s_check_back = true;
+  }
+}
 
 // IPC buffers (32-byte aligned, flushed/invalidated around every call)
 static u32 s_params[16] ALIGNED(32);
@@ -80,6 +98,17 @@ static void sleep_ms(u32 ms) {
   while (os_message_queue_receive(s_queue, &msg, 1) == 0) {
   }
   for (u32 t = 0; t < ms; t += 10) os_message_queue_receive(s_queue, &msg, 0);
+}
+
+// Waits inside the Wi-Fi start-up stop as soon as the game starts closing the portal (exit or
+// Reset): the Wii's shutdown waits for every network user, and a start-up still busy then (up to
+// ~40 s with Wi-Fi gone) left the Wii on a black screen. True: stop, the game is leaving.
+static bool wait_or_leave(u32 ms) {
+  for (u32 t = 0; t < ms; t += 50) {
+    if (s_leave_pending) return true;
+    sleep_ms(ms - t < 50 ? ms - t : 50);
+  }
+  return s_leave_pending;
 }
 
 // Cache handling for buffers the network software fills. It copies into them with this same ARM
@@ -199,30 +228,118 @@ static s32 so_sendto(s32 s, const u8* buf, u32 len, const u8* to) {
   return so_sendto_on(s_top, s_params, s, buf, len, to);
 }
 
-static bool net_startup(void) {
+// KD (the network service) counts the socket users it started; the Wii's shutdown waits until
+// that count is back to zero. Every start-up we make is matched by exactly one clean-up.
+static bool s_kd_started;
+
+static s32 kd_result(void) { return (s32)((s_kd[0] << 24) | (s_kd[1] << 16) | (s_kd[2] << 8) | s_kd[3]); }
+
+static void kd_startup(void) {
   // NWC24 / KD startup brings the interface up with the console's saved Wi-Fi
   // settings (same sequence as libogc's net_init).
   s32 fd = os_open("/dev/net/kd/request", 0);
-  if (fd >= 0) {
-    for (int i = 0; i < 50; i++) {
-      out_ready(s_kd, 32);
-      s32 r = os_ioctl(fd, 6, 0, 0, s_kd, 32);
-      s32 res = (s32)((s_kd[0] << 24) | (s_kd[1] << 16) | (s_kd[2] << 8) | s_kd[3]);
-      if (r == 0 && res == -29) {
-        sleep_ms(100);
-        continue;
-      }
-      sky_log("net: KD startup ioctl=%d result=%d", r, res);
-      break;
-    }
-    os_close(fd);
-  } else {
+  if (fd < 0) {
     sky_log("net: open /dev/net/kd/request failed: %d", fd);
+    return;
   }
+  for (int i = 0; i < 50; i++) {
+    out_ready(s_kd, 32);
+    s32 r = os_ioctl(fd, 6, 0, 0, s_kd, 32);
+    s32 res = kd_result();
+    if (r == 0 && res == -29) {  // busy: try again shortly
+      sleep_ms(100);
+      continue;
+    }
+    // (Retrying other results, e.g. the -22 every start gets, was tried: 20 start-ups in 5 s left
+    // Wi-Fi off for good on a real Wii, the module stuck starting. One call, as libogc makes.)
+    sky_log("net: KD startup ioctl=%d result=%d", r, res);
+    // Count it as started whenever KD took the call: an extra clean-up is harmless, a missing one
+    // leaves the Wii on a black screen at exit.
+    if (r == 0) s_kd_started = true;
+    break;
+  }
+  os_close(fd);
+}
+
+__attribute__((unused)) static void kd_cleanup(void) {  // unused: see network_down()
+  if (!s_kd_started) return;
+  s_kd_started = false;
+  s32 fd = os_open("/dev/net/kd/request", 0);
+  if (fd < 0) return;
+  out_ready(s_kd, 32);
+  s32 r = os_ioctl(fd, 7, 0, 0, s_kd, 32);  // NWC24 cleanup socket
+  os_close(fd);
+  sky_log("net: KD cleanup ioctl=%d result=%d", r, kd_result());
+}
+
+// Ask NCD (the network configuration service) for the link status: besides answering, this brings
+// the wireless interface up with the console's saved settings (libogc's net_init does it first).
+// It matters after a HOME Menu Reset: the game shuts the network down, IOS reloads (restarting this
+// module) and Wi-Fi stays off; starting from USB Loader GX works only because the loader turned
+// Wi-Fi on. Seen on a real Wii: right at boot the device isn't there yet (-6); seconds later the
+// call succeeds and KD's start-up then also succeeds (0 instead of -33). So wait for it to exist.
+#define NCD_GETLINKSTATUS 7
+static u8 s_ncd[32] ALIGNED(32);
+static bool ncd_link_up(void) {
+  s32 fd = -1;
+  for (int i = 0; i < 75; i++) {  // up to 15 s for NCD to register
+    fd = os_open("/dev/net/ncd/manage", 0);
+    if (fd >= 0 || fd != -6) break;
+    if (wait_or_leave(200)) return false;
+  }
+  if (fd < 0) {
+    sky_log("net: open /dev/net/ncd/manage failed: %d", fd);
+    return false;
+  }
+  ioctlv v[1];
+  v[0].data = s_ncd;
+  v[0].len = sizeof(s_ncd);
+  out_ready(s_ncd, sizeof(s_ncd));
+  s32 r = os_ioctlv(fd, NCD_GETLINKSTATUS, 0, 1, v);
+  os_close(fd);
+  s32 res = (s32)((s_ncd[0] << 24) | (s_ncd[1] << 16) | (s_ncd[2] << 8) | s_ncd[3]);
+  sky_log("net: NCD link status ioctl=%d result=%d", r, res);
+  // The interface comes up in the background: sockets made at once got ENETRESET on a real Wii.
+  wait_or_leave(2000);
+  return r >= 0;
+}
+
+// Wi-Fi link state as the socket service reports it (libogc's SO_GETINTERFACEOPT_LINKSTATE;
+// Dolphin answers 1 for "up"). Logged to learn what it reads after a Reset: the address alone can't
+// tell, as GETHOSTID keeps reporting the old one while Wi-Fi is off. Negative: the call failed.
+#define SOV_GETINTERFACEOPT 0x1C
+static u32 s_ifopt_in[8] ALIGNED(32);
+static u32 s_ifopt_out[8] ALIGNED(32);
+static u32 s_ifopt_len[8] ALIGNED(32);
+static s32 link_state(void) {
+  if (s_top < 0) return -1;
+  s_ifopt_in[0] = 0xFFFE;  // interface level
+  s_ifopt_in[1] = 0x1005;  // link state
+  s_ifopt_len[0] = 4;
+  os_sync_after_write(s_ifopt_in, 8);
+  out_ready(s_ifopt_out, 4);
+  out_ready(s_ifopt_len, 4);
+  ioctlv v[3];
+  v[0].data = s_ifopt_in, v[0].len = 8;
+  v[1].data = s_ifopt_out, v[1].len = 4;
+  v[2].data = s_ifopt_len, v[2].len = 4;
+  s32 r = os_ioctlv(s_top, SOV_GETINTERFACEOPT, 1, 2, v);
+  return r < 0 ? r : (s32)s_ifopt_out[0];
+}
+
+// The same order as libogc's net_init, which every homebrew app uses to bring Wi-Fi up: NCD link
+// status (wakes the wireless interface), KD start-up, socket start-up, then wait for an address.
+// After a HOME Menu Reset IOS reloads with Wi-Fi off and nothing else does this, so it must be
+// complete here. (Before, KD went first and failed with -33 until NCD had run.)
+static bool net_startup(void) {
+  sky_led(LED_STARTING);
+  ncd_link_up();
+  if (s_leave_pending) return false;
+  kd_startup();
 
   for (int i = 0; i < 50 && s_top < 0; i++) {
     s_top = os_open("/dev/net/ip/top", 0);
-    if (s_top < 0) sleep_ms(200);
+    if (s_top < 0 && wait_or_leave(200)) return false;
   }
   if (s_top < 0) {
     sky_log("net: open /dev/net/ip/top failed: %d", s_top);
@@ -230,16 +347,17 @@ static bool net_startup(void) {
   }
   s32 r = ioctl_sync(SO_STARTUP, 0, 0, 0, 0);
   sky_log("net: socket startup -> %d", r);
-  for (int i = 0; i < 60; i++) {
+  for (int i = 0; i < 40; i++) {  // up to 20 s (libogc allows 10 s)
     s_ip = (u32)ioctl_sync(SO_GETHOSTID, 0, 0, 0, 0);
     if (s_ip && s_ip != 0xFFFFFFFF) {
-      sky_log("net: Wii IP address %u.%u.%u.%u (TCP port %u)", s_ip >> 24, (s_ip >> 16) & 255,
-              (s_ip >> 8) & 255, s_ip & 255, SKY_TCP_PORT);
+      sky_log("net: Wii IP address %u.%u.%u.%u (TCP port %u), link state %d", s_ip >> 24, (s_ip >> 16) & 255,
+              (s_ip >> 8) & 255, s_ip & 255, SKY_TCP_PORT, link_state());
       return true;
     }
-    sleep_ms(500);
+    if (i == 4) sky_log("net: no IP address yet (link state %d); waiting", link_state());
+    if (wait_or_leave(500)) return false;
   }
-  sky_log("net: no IP address (is Wi-Fi set up in Wii Settings?)");
+  sky_log("net: no IP address (link state %d; is Wi-Fi set up in Wii Settings?)", link_state());
   return false;
 }
 
@@ -426,10 +544,25 @@ static s32 make_server(s32* lsock, s32* usock) {
   return 0;
 }
 
+// Give the last log lines a moment to reach the app before the connection closes: the main
+// thread forwards queued lines on its next tick and the send thread sends them. At most 300 ms,
+// so releasing the network on exit is barely delayed.
+static void flush_logs(void) {
+  for (u32 t = 0; t < 300; t += 10) {
+    if (s_client < 0 || s_tx_error != 1) return;
+    if (!ring_used(&g_logq) && !ring_used(&g_tx)) {
+      sleep_ms(30);  // the last segment leaving the send thread
+      return;
+    }
+    sleep_ms(10);
+  }
+}
+
 static void serve(void) {
   s32 lsock = -1, usock = -1;
   if (make_server(&lsock, &usock) < 0) goto out;
   sky_log("net: waiting for the SkyPortal app");
+  sky_led(LED_WAITING);
 
   s32 client = -1;
   u32 connected_at = 0;
@@ -437,11 +570,20 @@ static void serve(void) {
   // while not. Hearing nothing for long means the Wii's own Wi-Fi has died
   // (it can, e.g. after a burst of large packets), so bring it up again.
   u32 last_heard = g_now_ms;
+  u32 last_tcp = g_now_ms;    // last accept or data on the app connection
+  u32 last_search = 0;        // last discovery request (the app looking for us)
+  u32 id_checked = g_now_ms;
   int poll_errors = 0, recv_errors = 0;
   for (;;) {
     if (leaving()) {
+      plat_game_id_check("when the network is released");
       sky_log("net: the game is exiting; releasing the network");
+      flush_logs();
       break;
+    }
+    if ((u32)(g_now_ms - id_checked) >= 100) {
+      id_checked = g_now_ms;
+      plat_game_id_check(0);
     }
     u32 n = 0;
     s_poll[n].socket = lsock, s_poll[n].events = POLL_IN, s_poll[n++].revents = 0;
@@ -476,11 +618,14 @@ static void serve(void) {
           so_close(client);
         }
         client = c;
+        last_tcp = g_now_ms;
+        sky_led(LED_OFF);
         recv_errors = 0;
         connected_at = g_now_ms;
         so_setsockopt(client, IPPROTO_TCP, TCP_NODELAY, 1);
         so_setsockopt(client, IPPROTO_TCP, TCP_MAXSEG, SKY_SEGMENT);
-        so_setsockopt(client, SOL_SOCKET, SO_KEEPALIVE, 1);
+        // No SO_KEEPALIVE: with it, the Wii's network reset itself (ENETRESET on every socket)
+        // about 297 s into each connection, every time, despite the app's 2 s heartbeat.
         s_tx_error = 1;
         s_client = client;
         g_client_epoch++;
@@ -489,12 +634,37 @@ static void serve(void) {
     }
     if (s_poll[1].revents & POLL_IN) {
       last_heard = g_now_ms;
+      last_search = g_now_ms;
       handle_discovery(usock);
     }
+    // The app finds us (discovery works) but can't connect: seen after a stall, with the Wii
+    // answering pings and searches while TCP connections timed out, for good. The searches kept
+    // the quiet check below from firing, so rebuild the sockets here (and Wi-Fi if it repeats).
+    if ((u32)(g_now_ms - last_tcp) >= 15000 && last_search && (u32)(g_now_ms - last_search) < 5000) {
+      static u32 wedged;
+      sky_log("net: the app can find the Wii but not connect; rebuilding the %s", wedged ? "network" : "sockets");
+      if (wedged++) s_full_restart = true;
+      break;
+    }
     if (s_poll[0].revents & POLL_IN) last_heard = g_now_ms;
+    if (s_check_back && (u32)(g_now_ms - s_back_at) >= BACK_CHECK_MS) {
+      s_check_back = false;
+      if ((s32)(last_heard - s_back_at) < 0) {
+        sky_log("net: nothing from the app since the game restarted; rebuilding the network");
+        s_full_restart = true;
+        break;
+      }
+    }
     u32 quiet = g_now_ms - last_heard;
+    // Diagnose stalls: the app pings every 2 s, so 3 s of silence while connected is a stall.
+    // Logged with the link state (0 would mean Wi-Fi itself dropped); shown when the app reconnects.
+    static u32 stall_logged_at;
+    if (client >= 0 && quiet >= 3000 && stall_logged_at != last_heard) {
+      stall_logged_at = last_heard;
+      sky_log("net: stall: nothing from the app for 3 s (link state %d)", link_state());
+    }
     if (quiet > (client >= 0 ? 20000u : 30000u)) {
-      sky_log("net: nothing from the app for %u s; restarting Wi-Fi", quiet / 1000);
+      sky_log("net: nothing from the app for %u s (link state %d); restarting Wi-Fi", quiet / 1000, link_state());
       s_full_restart = true;
       break;
     }
@@ -504,6 +674,8 @@ static void serve(void) {
       s32 got = so_recvfrom(client, s_io, sizeof(s_io), 0);
       if (got > 0) {
         recv_errors = 0;
+        last_tcp = g_now_ms;
+        if (g_now_ms - last_heard >= 3000) sky_log("net: stall over: app heard again after %u ms", g_now_ms - last_heard);
         last_heard = g_now_ms;
         for (u32 off = 0; off < (u32)got;) {  // main thread drains every 2 ms
           off += ring_write(&g_rx, s_io + off, (u32)got - off > 256 ? 256 : (u32)got - off);
@@ -520,6 +692,7 @@ static void serve(void) {
     if (client >= 0 && drop != 1) {
       sky_log("net: app connection lost after %u s: %s (%d)", (g_now_ms - connected_at) / 1000,
               errname(drop), drop);
+      sky_led(LED_WAITING);
       s_client = -1;
       so_close(client);
       client = -1;
@@ -532,23 +705,26 @@ out:
   if (usock >= 0) so_close(usock);
 }
 
-// Hand the network back: sockets are already closed (serve() closes them on its way out); tell
-// KD we're done with it (the matching call to the start-up in net_startup), and close our handle.
-static void release_network(void) {
+// Let go of everything network-related we hold: sockets are already closed (serve() closes them
+// on its way out); close our handle and end our KD use, so the next start-up begins from scratch.
+static void network_down(void) {
   s_client = -1;
-  s_net_gen++;
-  if (g_tx_queue >= 0) os_message_queue_send(g_tx_queue, 3, 1);  // the send thread drops its handle
-  s32 fd = os_open("/dev/net/kd/request", 0);
-  if (fd >= 0) {
-    out_ready(s_kd, 32);
-    s32 r = os_ioctl(fd, 7, 0, 0, s_kd, 32);  // NWC24 cleanup socket
-    os_close(fd);
-    sky_log("net: network released (KD cleanup %d)", r);
-  }
+  s_net_gen++;  // the send thread reopens its own handle next time
   if (s_top >= 0) {
     os_close(s_top);
     s_top = -1;
   }
+  // No KD clean-up here (libogc's net_deinit doesn't do one either). Seen on a real Wii, twice:
+  // a release (the game closing the portal while it boots) whose clean-up told KD we were done,
+  // a restart, then Wi-Fi switched off exactly 5 minutes later, with WiiConnect24 off.
+}
+
+// The game has exited: hand the network back, and the send thread drops its handle too.
+static void release_network(void) {
+  sky_led(LED_OFF);
+  network_down();
+  if (g_tx_queue >= 0) os_message_queue_send(g_tx_queue, 3, 1);
+  sky_log("net: network released");
 }
 
 void net_thread_main(void) {
@@ -568,13 +744,20 @@ void net_thread_main(void) {
       sky_log("net: the game is back; starting the network again");
       continue;
     }
-    if (s_top >= 0 || net_startup()) serve();
-    if (s_full_restart && s_top >= 0) {
+    if (s_top < 0 && s_leave_pending) {  // the game may be leaving: don't start Wi-Fi meanwhile
+      sleep_ms(50);
+      continue;
+    }
+    if (s_top < 0 && !net_startup()) {
+      network_down();  // start over completely next time, not on top of a half-started network
+      wait_or_leave(2000);
+      continue;
+    }
+    serve();
+    if (s_full_restart) {
       s_full_restart = false;
-      s_net_gen++;
-      os_close(s_top);
-      s_top = -1;
-      sleep_ms(1000);
+      network_down();
+      wait_or_leave(1000);
       continue;  // net_startup() again: KD start-up, sockets, IP
     }
     // Rebuild sockets quickly; redo the full Wi-Fi start-up only if the
@@ -583,8 +766,7 @@ void net_thread_main(void) {
       u32 ip = (u32)ioctl_sync(SO_GETHOSTID, 0, 0, 0, 0);
       if (!ip || ip == 0xFFFFFFFF) {
         sky_log("net: lost the IP address; restarting Wi-Fi");
-        os_close(s_top);
-        s_top = -1;
+        network_down();
       } else if (ip != s_ip) {
         s_ip = ip;
         sky_log("net: Wii IP address is now %u.%u.%u.%u", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255,

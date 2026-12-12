@@ -608,6 +608,115 @@ class ControllerTests(unittest.TestCase):
             C.RETRY_SECONDS = old_retry
             wii.close()
 
+    def test_taking_a_figure_off_saves_what_the_wii_holds(self):
+        """A game write whose event never reached the app (lost in a Wi-Fi stall) is still saved
+        when the figure is taken off, whether the app is connected then or not."""
+        from skyportal import controller as C
+        from skyportal.sim import SimWiiServer
+
+        wii = SimWiiServer()
+        real_discover = L.discover_wii
+        L.discover_wii = lambda *a, **k: real_discover(timeout=0.4, port=wii.udp_port, targets=["127.0.0.1"])
+        old_retry = C.RETRY_SECONDS
+        C.RETRY_SECONDS = 1
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                c = self.make(td)
+                (Path(td) / "figs").mkdir(exist_ok=True)
+                p = Path(td) / "figs" / "Spyro.sky"
+                q = Path(td) / "figs" / "Bash.sky"
+                p.write_bytes(fig(16, 0))
+                q.write_bytes(fig(17, 0))
+                c.connect(C.WIFI_AUTO)
+                self.assertTrue(pump_until(c, lambda: c.is_connected, 8))
+                c.place(0, p)
+                self.assertTrue(pump_until(c, lambda: wii.bridge.portal.loaded[0], 5))
+                # Connected: the game's write is on the Wii only.
+                wii.bridge.portal.data[0][8 * 16 : 8 * 16 + 4] = b"COIN"
+                c.toggle(0)
+                self.assertTrue(pump_until(c, lambda: p.read_bytes()[8 * 16 : 8 * 16 + 4] == b"COIN", 5),
+                                "saved on lift-off")
+                self.assertTrue(pump_until(c, lambda: not wii.bridge.portal.loaded[0], 5))
+                # Disconnected: taken off while the link is down, saved at the next sync.
+                c.place(1, q)
+                self.assertTrue(pump_until(c, lambda: wii.bridge.portal.loaded[1], 5))
+                wii.bridge.portal.data[1][8 * 16 : 8 * 16 + 4] = b"GEMS"
+                wii.drop_client()
+                self.assertTrue(pump_until(c, lambda: not c.is_connected, 5))
+                c.clear(1)
+                self.assertTrue(pump_until(c, lambda: c.is_connected, 10), "auto-reconnect")
+                self.assertTrue(pump_until(c, lambda: q.read_bytes()[8 * 16 : 8 * 16 + 4] == b"GEMS", 5),
+                                "saved after reconnecting")
+                self.assertTrue(pump_until(c, lambda: not wii.bridge.portal.loaded[1], 5))
+                # Closing the app takes figures off the portal, saving them first.
+                c.clear(0)
+                c.place(2, p)
+                self.assertTrue(pump_until(c, lambda: wii.bridge.portal.loaded[2], 5))
+                wii.bridge.portal.data[2][8 * 16 : 8 * 16 + 4] = b"EXIT"
+                c.close()
+                self.assertFalse(wii.bridge.portal.loaded[2], "taken off when the app closes")
+                self.assertEqual(p.read_bytes()[8 * 16 : 8 * 16 + 4], b"EXIT")
+                self.assertFalse(c.slots[2].placed)
+        finally:
+            L.discover_wii = real_discover
+            C.RETRY_SECONDS = old_retry
+            wii.close()
+
+    def test_take_off_waits_for_the_games_save(self):
+        """Dragging a figure off while the game is playing waits for the game's next save of it,
+        then SAVE_SETTLE more; asking again, or within JUST_SAVED of a save, takes it off at once."""
+        from skyportal import controller as C
+        from skyportal.sim import SimWiiServer
+
+        wii = SimWiiServer()
+        real_discover = L.discover_wii
+        L.discover_wii = lambda *a, **k: real_discover(timeout=0.4, port=wii.udp_port, targets=["127.0.0.1"])
+        old_settle = C.SAVE_SETTLE
+        C.SAVE_SETTLE = 0.5
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                c = self.make(td)
+                (Path(td) / "figs").mkdir(exist_ok=True)
+                p = Path(td) / "figs" / "Spyro.sky"
+                q = Path(td) / "figs" / "Bash.sky"
+                p.write_bytes(fig(16, 0))
+                q.write_bytes(fig(17, 0))
+                c.connect(C.WIFI_AUTO)
+                self.assertTrue(pump_until(c, lambda: c.is_connected, 8))
+                c.active = True  # the game is using the portal
+                c.place(0, p)
+                self.assertTrue(pump_until(c, lambda: wii.bridge.portal.loaded[0], 5))
+                c.take_off(0)
+                self.assertEqual(c.slots[0].lift_pending, "remove")
+                pump_until(c, lambda: False, 0.8)
+                self.assertTrue(wii.bridge.portal.loaded[0], "still on: no save yet")
+                wii.bridge.portal.data[0][8 * 16 : 8 * 16 + 16] = b"COINCOINCOINCOIN"  # the game saves
+                c._on_event(L.MSG_EV_WRITE, bytes([0, 8]) + b"COINCOINCOINCOIN")
+                pump_until(c, lambda: False, 0.2)
+                self.assertTrue(wii.bridge.portal.loaded[0], "still on: the save's burst may not be over")
+                self.assertTrue(pump_until(c, lambda: not wii.bridge.portal.loaded[0], 5), "off after the save")
+                self.assertTrue(c.slots[0].empty)
+                self.assertEqual(p.read_bytes()[8 * 16 : 8 * 16 + 16], b"COINCOINCOINCOIN")
+                # Asking twice: off at once.
+                c.place(1, q)
+                self.assertTrue(pump_until(c, lambda: wii.bridge.portal.loaded[1], 5))
+                c.take_off(1)
+                c.take_off(1)
+                self.assertTrue(pump_until(c, lambda: not wii.bridge.portal.loaded[1], 5), "second ask: at once")
+                # Just saved: no wait.
+                c.place(2, q)
+                self.assertTrue(pump_until(c, lambda: wii.bridge.portal.loaded[2], 5))
+                c._on_event(L.MSG_EV_WRITE, bytes([2, 8]) + bytes(wii.bridge.portal.data[2][128:144]))
+                c.take_off(2)
+                self.assertFalse(c.slots[2].lift_pending if not c.slots[2].empty else "")
+                self.assertTrue(pump_until(c, lambda: not wii.bridge.portal.loaded[2], 5), "just saved: at once")
+                c.disconnect()
+                c.close()
+        finally:
+            L.discover_wii = real_discover
+            C.SAVE_SETTLE = old_settle
+            wii.close()
+
     def test_wifi_stall_detected_and_fast_reconnect_to_last_address(self):
         from skyportal import controller as C
         from skyportal.sim import SimWiiServer
